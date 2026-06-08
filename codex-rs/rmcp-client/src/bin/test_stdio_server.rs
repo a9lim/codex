@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rmcp::ErrorData as McpError;
@@ -38,6 +40,10 @@ struct TestToolServer {
     tools: Arc<Vec<Tool>>,
     resources: Arc<Vec<Resource>>,
     resource_templates: Arc<Vec<ResourceTemplate>>,
+    // Counters for the `cancel_probe` / `cancel_stats` tools, used to verify that
+    // a client which drops an in-flight tools/call sends notifications/cancelled.
+    cancel_started: Arc<AtomicUsize>,
+    cancel_observed: Arc<AtomicUsize>,
 }
 
 const MEMO_URI: &str = "memo://codex/example-note";
@@ -73,6 +79,8 @@ impl TestToolServer {
             Self::sync_readonly_tool(),
             Self::image_tool(),
             Self::image_scenario_tool(),
+            Self::cancel_probe_tool(),
+            Self::cancel_stats_tool(),
             sandbox_meta_tool,
         ];
         let resources = vec![Self::memo_resource()];
@@ -81,7 +89,45 @@ impl TestToolServer {
             tools: Arc::new(tools),
             resources: Arc::new(resources),
             resource_templates: Arc::new(resource_templates),
+            cancel_started: Arc::new(AtomicUsize::new(0)),
+            cancel_observed: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn cancel_probe_tool() -> Tool {
+        #[expect(clippy::expect_used)]
+        let schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }))
+        .expect("cancel_probe tool schema should deserialize");
+        let mut tool = Tool::new(
+            Cow::Borrowed("cancel_probe"),
+            Cow::Borrowed(
+                "Block until the client cancels this request, recording the cancellation.",
+            ),
+            Arc::new(schema),
+        );
+        tool.annotations = Some(ToolAnnotations::new().read_only(true));
+        tool
+    }
+
+    fn cancel_stats_tool() -> Tool {
+        #[expect(clippy::expect_used)]
+        let schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }))
+        .expect("cancel_stats tool schema should deserialize");
+        let mut tool = Tool::new(
+            Cow::Borrowed("cancel_stats"),
+            Cow::Borrowed("Return how many cancel_probe calls started and observed cancellation."),
+            Arc::new(schema),
+        );
+        tool.annotations = Some(ToolAnnotations::new().read_only(true));
+        tool
     }
 
     fn echo_tool() -> Tool {
@@ -546,6 +592,23 @@ impl ServerHandler for TestToolServer {
                 let args = Self::parse_call_args::<SyncArgs>(&request, "sync_readonly")?;
                 Self::sync_result(args).await
             }
+            "cancel_probe" => {
+                self.cancel_started.fetch_add(1, Ordering::SeqCst);
+                // Wait for the client's notifications/cancelled, which rmcp
+                // surfaces by cancelling this request's context token. The sleep
+                // is a fallback so a regression fails fast instead of hanging.
+                tokio::select! {
+                    _ = context.ct.cancelled() => {
+                        self.cancel_observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ = sleep(Duration::from_secs(30)) => {}
+                }
+                Ok(Self::structured_result(json!({ "result": "done" })))
+            }
+            "cancel_stats" => Ok(Self::structured_result(json!({
+                "started": self.cancel_started.load(Ordering::SeqCst),
+                "cancelled": self.cancel_observed.load(Ordering::SeqCst),
+            }))),
             other => Err(McpError::invalid_params(
                 format!("unknown tool: {other}"),
                 None,

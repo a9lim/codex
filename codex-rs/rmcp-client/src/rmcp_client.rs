@@ -22,6 +22,7 @@ use reqwest::header::AUTHORIZATION;
 use reqwest::header::HeaderMap;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResult;
+use rmcp::model::CancelledNotificationParam;
 use rmcp::model::ClientNotification;
 use rmcp::model::ClientRequest;
 use rmcp::model::CreateElicitationRequestParams;
@@ -41,6 +42,7 @@ use rmcp::model::ReadResourceResult;
 use rmcp::model::RequestId;
 use rmcp::model::ServerResult;
 use rmcp::model::Tool;
+use rmcp::service::Peer;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
 use rmcp::service::{self};
@@ -212,6 +214,64 @@ where
                 }
             }
         }
+    }
+}
+
+/// Emits an MCP `notifications/cancelled` for an in-flight request if the
+/// request future is dropped before its response resolves.
+///
+/// rmcp only sends a cancellation on an explicit `RequestHandle::cancel()` or an
+/// armed per-request `PeerRequestOptions::timeout` (which this client does not
+/// set — see `call_tool`). Neither fires when the future is simply dropped, and
+/// our two cancellation paths both drop it: a user interrupt aborts the tool
+/// task (`tools::parallel` calls `handle.abort()` for tools that don't wait for
+/// runtime cancellation), and `active_time_timeout` drops the operation on
+/// expiry. Without this guard the server never learns and runs the tool to
+/// completion, orphaned.
+///
+/// The notification is sent from a detached task: the drop is usually caused by
+/// the surrounding tool task being aborted, so an inline `.await` would be
+/// cancelled along with it before the message was flushed to the transport.
+struct CancelOnDrop {
+    peer: Peer<RoleClient>,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(peer: Peer<RoleClient>, request_id: RequestId) -> Self {
+        Self {
+            peer,
+            request_id,
+            armed: true,
+        }
+    }
+
+    /// Disarm once the response has resolved (success or error) so a normal
+    /// return does not emit a spurious cancellation.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let peer = self.peer.clone();
+        let request_id = self.request_id.clone();
+        runtime.spawn(async move {
+            let _ = peer
+                .notify_cancelled(CancelledNotificationParam {
+                    request_id,
+                    reason: Some("client cancelled the tool call".to_string()),
+                })
+                .await;
+        });
     }
 }
 
@@ -578,7 +638,7 @@ impl RmcpClient {
                 async move {
                     let mut options = rmcp::service::PeerRequestOptions::no_options();
                     options.meta = meta;
-                    let result = service
+                    let handle = service
                         .peer()
                         .send_request_with_option(
                             ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
@@ -586,10 +646,14 @@ impl RmcpClient {
                             )),
                             options,
                         )
-                        .await?
-                        .await_response()
                         .await?;
-                    match result {
+                    // Tell the server to stop if this future is dropped (turn
+                    // interrupt or timeout) before the response arrives.
+                    let mut cancel_on_drop =
+                        CancelOnDrop::new(service.peer().clone(), handle.id.clone());
+                    let response = handle.await_response().await;
+                    cancel_on_drop.disarm();
+                    match response? {
                         ServerResult::CallToolResult(result) => Ok(result),
                         _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
                     }
